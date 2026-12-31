@@ -7,8 +7,8 @@ from aiohttp.test_utils import TestClient, TestServer
 import emby_proxy as ep
 from test_proxy import login
 
-UID = "80305d4ff0d54009ba84ee18504cd135"
-PHONE = "92.184.104.7"
+UID = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+PHONE = "203.0.113.84"
 KEY = "CLEAPI"
 
 

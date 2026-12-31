@@ -185,7 +185,7 @@ async def main():
         async with s.get(U + "/.env", headers=dict(NET, **{"X-Forwarded-For": "198.51.100.7",
                                                            "User-Agent": "zgrab/0.x"})) as r:
             check("robot qui cherche .env : 404 et banni", r.status == 404, r.status)
-        PHONE = dict(NET, **{"X-Forwarded-For": "92.184.104.7",
+        PHONE = dict(NET, **{"X-Forwarded-For": "203.0.113.84",
                              "User-Agent": "Emby/3 CFNetwork/3896.100.1.2.1 Darwin/27.0.0"})
         async with s.get(U + "/emby/System/Info/Public", headers=NET) as r:
             d = await r.json()
@@ -438,7 +438,7 @@ async def main():
             await p.click("#aBots")
             await p.wait_for_timeout(300)
             check("bouton Masquer les robots : robots caches, les autres tentatives restent",
-                  "198.51.100.7" not in hid and "92.184.104.7" in hid
+                  "198.51.100.7" not in hid and "203.0.113.84" in hid
                   and "Afficher les robots" in lbl
                   and "198.51.100.7" in await p.inner_text("#attempts"), [lbl, hid[:200]])
             off = await p.inner_text("#mfaSum")
@@ -457,7 +457,7 @@ async def main():
             check("tableaux longs : hauteur limitee, avec ascenseur", box == "340px", box)
             phone = await p.inner_text("#attempts")
             check("fiche de l'iPhone inconnu : compte vise, ses appareils, ce qu'il a obtenu",
-                  "92.184.104.7" in phone and "Compte Emby visé : paul" in phone
+                  "203.0.113.84" in phone and "Compte Emby visé : paul" in phone
                   and "Ses appareils dans Emby : Chrome" in phone
                   and "GET /emby/Users/Public -> 200" in phone, phone[:900])
             await p.click("button[data-t=sec]")
