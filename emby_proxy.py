@@ -93,7 +93,7 @@ def _accept_duplicate_content_type():
 DUP_CONTENT_TYPE_OK = _accept_duplicate_content_type()
 from emby_proxy_lang import normalize as lang_normalize
 
-__version__ = "2.6.26"
+__version__ = "2.6.27"
 
 APP_DIR = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
            else Path(__file__).resolve().parent)
@@ -1487,12 +1487,14 @@ PUBLIC_RE = re.compile(
     r"^/(?:$|web(?:/.*)?$|favicon\.ico$|robots\.txt$"
     r"|System/Info/Public/?$|System/Ping/?$"
     r"|Users/Public/?$|Users/AuthenticateByName/?$|Users/[^/]+/Authenticate/?$"
-    r"|Users/ForgotPassword(?:/Pin)?/?$"
     r"|Users/[^/]+/Images/[A-Za-z]+(?:/\d+)?/?$"       # avatars de la page de connexion
     r"|__gate/?$"                                       # double authentification
     r"|Branding/(?:Configuration|Css(?:\.css)?)/?$)", re.I)
 # dans les parametres : API REST de WordPress par l'adresse racine
 SCANNER_QS_RE = re.compile(r"(?:^|&)rest_route=", re.I)
+# Reinitialisation du mot de passe par code PIN : Emby ne l'accepte que du
+# reseau local ; derriere le proxy il pourrait croire qu'Internet est local.
+FORGOT_RE = re.compile(r"^/Users/ForgotPassword(?:/|$)", re.I)
 LOGIN_RE = re.compile(r"^/Users/(?:AuthenticateByName|[^/]+/Authenticate)/?$", re.I)
 
 
@@ -3563,7 +3565,8 @@ class DeviceTrust:
                 self.key = str(d.get("key") or "")
                 self.users = {str(k): dict(v) for k, v in (d.get("users") or {}).items()}
                 self.trusted = {str(k): dict(v) for k, v in
-                                (d.get("trusted") or {}).items()}
+                                (d.get("trusted") or {}).items()
+                                if self.usable_id(k)}     # anciens numeros internes
             except (OSError, ValueError, TypeError, AttributeError):
                 pass
 
@@ -3580,8 +3583,17 @@ class DeviceTrust:
             log.warning("appareils autorises non enregistres : %s", exc)
 
     # -- appareils ------------------------------------------------------
+    @staticmethod
+    def usable_id(dev):
+        """Pas un numero interne d'Emby (1, 2, 3... : devinable) : les applis
+        annoncent des identifiants longs et aleatoires."""
+        dev = str(dev or "")
+        return len(dev) >= 4 and not dev.isdigit()
+
     def is_trusted(self, uid, dev, days=180):
         """Valide pour ce compte, depuis moins de `days` jours."""
+        if not self.usable_id(dev):
+            return False
         t = self.trusted.get(dev)
         return bool(t) and (uid in t["users"] or self.ANY in t["users"]) \
             and time.time() - t.get("t", 0) < days * 86400
@@ -4559,6 +4571,11 @@ class EmbyProxy:
             return await self._status_gate(request, handler, ip)
         if getattr(self.cfg, "require_login", True) and not self._may_pass(request, ip, np):
             return self._login_required(request, ip, np)
+        if FORGOT_RE.match(np) and not self.guard.is_local(ip):
+            self._attempt(request, ip, "admin",
+                          what="mot de passe oublie demande depuis Internet")
+            return self._refuse(request, ip, 403, "Mot de passe oublie : uniquement "
+                                "depuis le reseau local")
         why = await self._admin_refusal(request, ip, np)
         if why:
             return self._refuse(request, ip, 403, why)
@@ -5424,8 +5441,10 @@ class EmbyProxy:
         for d in items or []:
             if not isinstance(d, dict):
                 continue
-            for dev in {str(d.get("ReportedDeviceId") or ""), str(d.get("Id") or "")}:
-                if dev:
+            # l'identifiant que l'appli annonce elle-meme ; jamais le numero
+            # interne d'Emby (1, 2, 3... : devinable, il ouvrirait la porte)
+            for dev in {str(d.get("ReportedDeviceId") or d.get("Id") or "")}:
+                if DeviceTrust.usable_id(dev):
                     self.devtrust.trust(DeviceTrust.ANY, dev, _safe(str(d.get("Name") or ""), 60),
                                         _safe(str(d.get("AppName") or ""), 60), save=False)
                     n += 1
@@ -6287,8 +6306,8 @@ class EmbyProxy:
             return web.json_response({"ok": False, "error": "Adresse invalide. Exemple : "
                                       "http://192.168.1.10:8096"}, status=400)
         key = str(data.get("api_key", "")).strip()
-        if not key and not data.get("clear_key"):
-            key = self.cfg.api_key            # cle deja enregistree
+        if not key and not data.get("clear_key") and url == self.cfg.upstream:
+            key = self.cfg.api_key            # cle deja enregistree : jamais ailleurs
         return web.json_response(await self._probe_emby(url, key))
 
     async def config_save(self, request):
@@ -7209,7 +7228,8 @@ class EmbyProxy:
         self.sessions[tok] = now + self.cfg.session_hours * 3600
         resp = web.Response(status=303, headers={"Location": "/__proxy/"})
         resp.set_cookie("epx_session", tok, path="/__proxy/", httponly=True,
-                        samesite="Strict", secure=bool(self.cfg.tls_cert),
+                        samesite="Strict", secure=bool(self.cfg.tls_cert) or
+                        self._public_origin(request)[0] == "https",
                         max_age=int(self.cfg.session_hours * 3600))
         return resp
 
