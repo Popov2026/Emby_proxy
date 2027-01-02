@@ -1,0 +1,113 @@
+# Emby Proxy Player (appli de bureau) : essais puis applis Windows, Linux et
+# Mac, publiees en pre-version "player-vX.Y.Z" a chaque modification de
+# client/ sur la branche client-lourd.
+name: Emby Proxy Player
+
+on:
+  push:
+    branches: [client-lourd]
+    paths: ["client/**", ".github/workflows/player.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  VLC: "3.0.21"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q vlc-plugin-base libvlc5 ffmpeg libegl1 libxkbcommon0
+          pip install -r requirements.txt -r requirements-dev.txt -r client/desktop/requirements.txt
+      - name: Essai complet (faux Emby, vrai proxy, vraie video lue par VLC)
+        working-directory: client/desktop
+        run: QT_QPA_PLATFORM=offscreen python -m pytest -q -p no:cacheprovider tests
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, name: windows}
+          - {os: ubuntu-22.04, name: linux}
+          - {os: macos-14, name: mac}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r client/desktop/requirements.txt pyinstaller
+        shell: bash
+      - name: VLC livre avec l'appli (Windows)
+        if: matrix.name == 'windows'
+        shell: bash
+        run: |
+          curl -sSLf -o vlc.zip "https://get.videolan.org/vlc/${VLC}/win64/vlc-${VLC}-win64.zip"
+          7z x -y vlc.zip >/dev/null
+          mkdir -p client/desktop/vlc
+          cp "vlc-${VLC}/libvlc.dll" "vlc-${VLC}/libvlccore.dll" client/desktop/vlc/
+          cp -r "vlc-${VLC}/plugins" client/desktop/vlc/
+          cp "vlc-${VLC}/COPYING.txt" client/desktop/vlc/VLC-LICENSE.txt
+      - name: VLC livre avec l'appli (Mac)
+        if: matrix.name == 'mac'
+        run: |
+          curl -sSLf -o vlc.dmg "https://get.videolan.org/vlc/${VLC}/macosx/vlc-${VLC}-arm64.dmg"
+          hdiutil attach -nobrowse -mountpoint /tmp/vlc vlc.dmg
+          mkdir -p client/desktop/vlc
+          cp /tmp/vlc/VLC.app/Contents/MacOS/lib/libvlc*.dylib client/desktop/vlc/
+          cp -R /tmp/vlc/VLC.app/Contents/MacOS/plugins client/desktop/vlc/
+          cp /tmp/vlc/VLC.app/Contents/Resources/COPYING client/desktop/vlc/VLC-LICENSE.txt || true
+          hdiutil detach /tmp/vlc
+      - name: Appli
+        shell: bash
+        working-directory: client/desktop
+        run: |
+          VER=$(python -c "import epx_player; print(epx_player.__version__)")
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          SEP=":"; [ "${{ matrix.name }}" = windows ] && SEP=";"
+          EXTRA=""; [ -d vlc ] && EXTRA="--add-data vlc${SEP}vlc"
+          pyinstaller --noconfirm --windowed --name "EmbyProxyPlayer" $EXTRA \
+            --hidden-import vlc --collect-submodules epx_player main.py
+          cp README.md dist/
+          cd dist
+          case "${{ matrix.name }}" in
+            windows) 7z a "../EmbyProxyPlayer-v$VER-windows.zip" EmbyProxyPlayer README.md >/dev/null ;;
+            mac) ditto -c -k --keepParent EmbyProxyPlayer.app "../EmbyProxyPlayer-v$VER-mac.zip" ;;
+            linux) tar czf "../EmbyProxyPlayer-v$VER-linux.tar.gz" EmbyProxyPlayer README.md ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: player-${{ matrix.name }}
+          path: client/desktop/EmbyProxyPlayer-v*
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {path: dist, merge-multiple: true}
+      - id: v
+        run: echo "ver=$(cd client/desktop && python3 -c 'import epx_player; print(epx_player.__version__)')" >> "$GITHUB_OUTPUT"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: player-v${{ steps.v.outputs.ver }}
+          name: Emby Proxy Player ${{ steps.v.outputs.ver }} (essai)
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          files: dist/*
+          body: |
+            Appli de bureau pour regarder les films d'un serveur Emby à travers
+            Emby Proxy (2.7.0 ou plus), lecture par VLC.
+            - Windows : dézipper, lancer EmbyProxyPlayer.exe (VLC est inclus).
+            - Mac : dézipper, clic droit sur EmbyProxyPlayer → Ouvrir (appli non signée).
+            - Linux : installer VLC (`sudo apt install vlc`), détarer, lancer EmbyProxyPlayer.

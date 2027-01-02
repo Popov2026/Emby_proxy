@@ -1,0 +1,5 @@
+__pycache__/
+/vlc/
+/build/
+/dist/
+*.spec
