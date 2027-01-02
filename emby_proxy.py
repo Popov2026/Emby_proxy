@@ -93,7 +93,7 @@ def _accept_duplicate_content_type():
 DUP_CONTENT_TYPE_OK = _accept_duplicate_content_type()
 from emby_proxy_lang import normalize as lang_normalize
 
-__version__ = "2.6.27"
+__version__ = "2.7.0"
 
 APP_DIR = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
            else Path(__file__).resolve().parent)
@@ -1488,7 +1488,8 @@ PUBLIC_RE = re.compile(
     r"|System/Info/Public/?$|System/Ping/?$"
     r"|Users/Public/?$|Users/AuthenticateByName/?$|Users/[^/]+/Authenticate/?$"
     r"|Users/[^/]+/Images/[A-Za-z]+(?:/\d+)?/?$"       # avatars de la page de connexion
-    r"|__gate/?$"                                       # double authentification
+    r"|__gate(?:/api)?/?$"                              # double authentification
+    r"|__client/status/?$"                              # appli Emby Proxy (cle verifiee)
     r"|Branding/(?:Configuration|Css(?:\.css)?)/?$)", re.I)
 # dans les parametres : API REST de WordPress par l'adresse racine
 SCANNER_QS_RE = re.compile(r"(?:^|&)rest_route=", re.I)
@@ -3945,6 +3946,7 @@ class EmbyProxy:
         self.downloads = {}             # compte -> {film: connexions en cours}
         self.devtrust = DeviceTrust(Path(cfg.path).parent / "emby_devices.json")
         self.dev_tickets = {}           # page de validation : ticket -> etat
+        self.client_keys = {}     # (cle de session, compte) verifies -> fin
         self.dlquota = DownloadQuota(Path(cfg.path).parent / "emby_downloads.json")
         self.auth_ips = {}              # adresse -> fin de validite (utilisateur connecte)
         self.admin_cache = {}           # utilisateur -> (administrateur ?, fin)
@@ -4361,6 +4363,8 @@ class EmbyProxy:
         if not self.cfg.status_port:
             self._admin_routes(app)
         app.router.add_post("/__gate", self.gate_post)
+        app.router.add_post("/__gate/api", self.gate_api)
+        app.router.add_get("/__client/status", self.client_status)
         app.router.add_route("*", "/{tail:.*}", self.handle)
         return app
 
@@ -5613,6 +5617,161 @@ class EmbyProxy:
                                           "pour %s (%d jours)" % (name, days))
         return resp
 
+    async def _emby_password(self, user, pw):
+        """Nom + mot de passe verifies aupres d'Emby (session aussitot
+        refermee). -> (uid, nom) ; ("", "") si refuse ; ConnectionError."""
+        uid, name, token = "", "", ""
+        try:
+            async with self.session.post(
+                    "%s/emby/Users/AuthenticateByName" % self.cfg.upstream,
+                    json={"Username": user, "Pw": pw},
+                    headers={"X-Emby-Authorization":
+                             'MediaBrowser Client="Emby Proxy", Device="Validation", '
+                             'DeviceId="emby-proxy-validation", Version="%s"'
+                             % __version__},
+                    timeout=ClientTimeout(total=15)) as r:
+                raw = await r.read()
+                if r.status == 200:
+                    d = json.loads(_decode(raw, r.headers.get("Content-Encoding")))
+                    uid = str(d["User"]["Id"]).lower()
+                    name, token = str(d["User"].get("Name") or user), d.get("AccessToken", "")
+        except (ClientError, asyncio.TimeoutError, OSError, ValueError, KeyError,
+                TypeError) as exc:
+            raise ConnectionError(str(exc))
+        if token:
+            await self._emby_logout(token)
+        return uid, name
+
+    # -- appli Emby Proxy (client lourd) : double authentification en JSON --
+    async def gate_api(self, request):
+        """Meme parcours que la page du proxy, pour l'appli : login -> QR code
+        (premiere fois) ou code -> l'appareil de l'appli est valide."""
+        if not self._devgate_on():
+            return web.json_response({"ok": True, "needed": False})
+        ip = request[CLIENT_IP]
+        try:
+            data = await request.json()
+            assert isinstance(data, dict)
+        except Exception:
+            return web.json_response({"ok": False, "error": "demande invalide"}, status=400)
+        step = str(data.get("step", "login"))
+        st, cfg_dir, now = self.devtrust, self.cfg.path.parent, time.time()
+        for k in [k for k, v in self.dev_tickets.items() if v["exp"] < now]:
+            del self.dev_tickets[k]
+        if step == "login":
+            dev = str(data.get("device_id", ""))[:128]
+            if not DeviceTrust.usable_id(dev):
+                return web.json_response({"ok": False, "error": "appareil invalide"},
+                                         status=400)
+            user, pw = str(data.get("user", ""))[:80].strip(), str(data.get("pw", ""))[:200]
+            try:
+                uid, name = await self._emby_password(user, pw)
+            except ConnectionError:
+                return web.json_response({"ok": False, "error": "Serveur Emby injoignable."},
+                                         status=502)
+            if not uid:
+                self._device_fail(request, "mot de passe faux pour « %s »" % _safe(user, 40))
+                return web.json_response({"ok": False, "error":
+                                          "Nom ou mot de passe incorrect."}, status=401)
+            if self.activity:
+                self.activity.info.users[uid] = name
+            dname = _safe(str(data.get("device", "")), 60)
+            app = _safe(str(data.get("app", "")), 60)
+            if st.is_exempt(uid) or st.is_trusted(uid, dev, self.cfg.device_validation_days):
+                self.guard.login_result(ip, True)
+                return web.json_response({"ok": True})
+            ticket = secrets.token_urlsafe(24)
+            tk = self.dev_tickets[ticket] = {"uid": uid, "name": name, "exp": now + 900,
+                                             "dev": dev, "dname": dname, "app": app}
+            if st.secret(uid, cfg_dir):
+                return web.json_response({"ok": False, "step": "code", "ticket": ticket})
+            tk["secret"] = base64.b32encode(secrets.token_bytes(20)).decode()
+            uri = "otpauth://totp/Emby:%s?" % quote(name) + urlencode({
+                "secret": tk["secret"], "issuer": "Emby", "algorithm": "SHA1",
+                "digits": 6, "period": 30})
+            return web.json_response({"ok": False, "step": "enroll", "ticket": ticket,
+                                      "secret": tk["secret"], "uri": uri,
+                                      "svg": totp_qr_svg(uri)},
+                                     headers={"Cache-Control": "no-store"})
+        ticket = str(data.get("ticket", ""))
+        tk = self.dev_tickets.get(ticket)
+        if not tk or "dev" not in tk:
+            return web.json_response({"ok": False, "error": "Demande expirée : recommence."},
+                                     status=400)
+        uid, name = tk["uid"], tk["name"]
+        if step == "enroll" and tk.get("secret"):
+            used = totp_verify(tk["secret"], data.get("code"))
+            if used is None:
+                self._device_fail(request, "code faux pour « %s »" % _safe(name, 40))
+                return web.json_response({"ok": False, "error":
+                                          "Code à 6 chiffres incorrect."}, status=401)
+            st.set_secret(uid, name, tk["secret"], cfg_dir)
+            st.last[uid] = used
+            self.seclog.add("config", ip, self.guard.is_local(ip), user=name,
+                            detail="double authentification : QR code cree par " + name)
+        elif step == "code" and not tk.get("secret"):
+            if not st.check_code(uid, data.get("code"), cfg_dir):
+                self._device_fail(request, "code faux pour « %s »" % _safe(name, 40))
+                return web.json_response({"ok": False, "error":
+                                          "Code à 6 chiffres incorrect."}, status=401)
+        else:
+            return web.json_response({"ok": False, "error": "Demande expirée : recommence."},
+                                     status=400)
+        self.dev_tickets.pop(ticket, None)
+        self.guard.login_result(ip, True)
+        st.trust(uid, tk["dev"], tk["dname"], tk["app"])
+        days = self.cfg.device_validation_days
+        self.seclog.add("config", ip, self.guard.is_local(ip), user=name,
+                        client=tk["app"], device=tk["dname"],
+                        detail="double authentification : appli validee (%d jours)" % days)
+        return web.json_response({"ok": True, "days": days})
+
+    # -- appli Emby Proxy : etat du compte (quota, telechargements) ---------
+    async def client_status(self, request):
+        """Pour l'appli, avec la cle de session Emby de l'utilisateur : son
+        quota de lecture, ses telechargements, sa double authentification."""
+        tok = Activity._auth_fields(request).get("token", "")
+        uid = str(request.query.get("uid", "")).lower()
+        if not tok or not re.fullmatch(r"[0-9a-f]{32}", uid):
+            return web.json_response({"error": "cle de session requise"}, status=401)
+        now = time.time()
+        if self.client_keys.get((tok, uid), 0) < now:
+            try:
+                async with self.session.get("%s/emby/Users/%s" % (self.cfg.upstream, uid),
+                                            headers={"X-Emby-Token": tok},
+                                            timeout=ClientTimeout(total=8)) as r:
+                    await r.read()
+                    ok = r.status == 200
+            except (ClientError, asyncio.TimeoutError, OSError):
+                return web.json_response({"error": "Emby injoignable"}, status=502)
+            if not ok:
+                return web.json_response({"error": "cle de session refusee"}, status=401)
+            if len(self.client_keys) > 5000:
+                self.client_keys = {k: v for k, v in self.client_keys.items() if v > now}
+            self.client_keys[(tok, uid)] = now + 300
+        out = {"version": __version__, "quota": {"enabled": False}}
+        snap = await asyncio.get_running_loop().run_in_executor(None, self.quota.snapshot)
+        if snap.get("enabled") and snap.get("running"):
+            row = next((u for u in snap["users"] if str(u["id"]).lower() == uid), None)
+            scopes = {s["id"]: s for s in snap["scopes"]}
+            out["quota"] = {"enabled": True, "dry_run": snap.get("dry_run", False),
+                            "exempt": bool(row and row["exempt"]),
+                            "state": row["state"] if row else "",
+                            "scopes": [dict(v, id=k, label=scopes.get(k, {}).get("label", k),
+                                            end=scopes.get(k, {}).get("end", ""))
+                                       for k, v in (row["scopes"] if row else {}).items()]}
+        dl = self.dlquota
+        dl._roll(self.cfg.dl_period)
+        u = dl.users.get(uid) or {"items": [], "bytes": 0}
+        out["downloads"] = {"period": self.cfg.dl_period, "max_count": self.cfg.dl_count,
+                            "max_gb": self.cfg.dl_gb, "count": len(u["items"]),
+                            "bytes": u["bytes"],
+                            "simultaneous": getattr(self.cfg, "max_downloads", 0)}
+        st = self.devtrust
+        out["mfa"] = {"enabled": self._devgate_on(), "exempt": st.is_exempt(uid),
+                      "qr": bool((st.users.get(uid) or {}).get("secret"))}
+        return web.json_response(out, headers={"Cache-Control": "no-store"})
+
     async def gate_post(self, request):
         if not self._devgate_on():
             raise web.HTTPNotFound()
@@ -5626,26 +5785,10 @@ class EmbyProxy:
             del self.dev_tickets[k]
         if step == "login":
             user, pw = str(data.get("user", ""))[:80].strip(), str(data.get("pw", ""))[:200]
-            uid, name, token = "", "", ""
             try:
-                async with self.session.post(
-                        "%s/emby/Users/AuthenticateByName" % self.cfg.upstream,
-                        json={"Username": user, "Pw": pw},
-                        headers={"X-Emby-Authorization":
-                                 'MediaBrowser Client="Emby Proxy", Device="Validation", '
-                                 'DeviceId="emby-proxy-validation", Version="%s"'
-                                 % __version__},
-                        timeout=ClientTimeout(total=15)) as r:
-                    raw = await r.read()
-                    if r.status == 200:
-                        d = json.loads(_decode(raw, r.headers.get("Content-Encoding")))
-                        uid = str(d["User"]["Id"]).lower()
-                        name, token = str(d["User"].get("Name") or user), d.get("AccessToken", "")
-            except (ClientError, asyncio.TimeoutError, OSError, ValueError, KeyError,
-                    TypeError):
+                uid, name = await self._emby_password(user, pw)
+            except ConnectionError:
                 return self._gate_form(request, "Serveur Emby injoignable.", 502)
-            if token:
-                await self._emby_logout(token)
             if not uid:
                 self._device_fail(request, "mot de passe faux pour « %s »" % _safe(user, 40))
                 return self._gate_form(request, "Nom ou mot de passe incorrect.", 401)
