@@ -38,7 +38,7 @@ jobs:
         include:
           - {os: windows-latest, name: windows}
           - {os: ubuntu-22.04, name: linux}
-          - {os: macos-14, name: mac}
+          - {os: macos-latest, name: mac}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -90,12 +90,14 @@ jobs:
           retention-days: 7
 
   release:
-    needs: build
+    needs: [test, build]
+    if: always() && needs.test.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: {path: dist, merge-multiple: true}
+        continue-on-error: true
       - id: v
         run: echo "ver=$(cd client/desktop && python3 -c 'import epx_player; print(epx_player.__version__)')" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v2
